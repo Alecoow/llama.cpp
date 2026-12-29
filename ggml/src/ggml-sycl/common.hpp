@@ -34,7 +34,7 @@
 
 namespace syclexp = sycl::ext::oneapi::experimental;
 
-#if defined(__INTEL_LLVM_COMPILER) && __has_include(<sycl/ext/oneapi/bfloat16.hpp>)
+#if defined(SYCL_LANGUAGE_VERSION) && __has_include(<sycl/ext/oneapi/bfloat16.hpp>)
     #include <sycl/ext/oneapi/bfloat16.hpp>
     #ifndef GGML_SYCL_HAS_BF16
         #define GGML_SYCL_HAS_BF16
@@ -303,8 +303,14 @@ static inline bool ggml_sycl_xmx_supports_arch(gpu_arch arch) {
 }
 
 // fewest columns for which the XMX kernel is faster than the other kernels
-static inline int ggml_sycl_xmx_min_cols(ggml_type type) {
-    return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ? 1 : 2;
+extern int g_sycl_q4_xmx_min;
+extern int g_sycl_q4_ffn_xmx_min;
+static inline int ggml_sycl_xmx_min_cols(ggml_type type, int64_t k, int64_t rows) {
+    if (type == GGML_TYPE_Q4_K) {
+        // Glimmer's up/gate and down projections have different reuse from attention.
+        return (k == 19968 || rows == 19968) ? g_sycl_q4_ffn_xmx_min : g_sycl_q4_xmx_min;
+    }
+    return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K ? 1 : 2;
 }
 
 static int g_all_sycl_device_count = -1;

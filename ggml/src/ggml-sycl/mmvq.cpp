@@ -1428,12 +1428,21 @@ static void mul_mat_vec_q4_K_q8_1_sycl_switch_ncols(
 }
 
 
+// Change workgroup size only, never the required hardware subgroup width.
+static size_t q4_subgroups(int columns, bool fused) {
+    static const int base = ggml_sycl_get_env("GGML_SYCL_MMVQ_SUBGROUPS", WARP_SIZE);
+    static const int verify = ggml_sycl_get_env("GGML_SYCL_MMVQ_VERIFY_SUBGROUPS", base);
+    static const int glu = ggml_sycl_get_env("GGML_SYCL_MMVQ_GLU_SUBGROUPS", base);
+    const int count = fused ? glu : (columns == 1 ? base : verify);
+    return count > 0 && count <= WARP_SIZE && (count & (count - 1)) == 0 ? count : WARP_SIZE;
+}
+
 static void reorder_mul_mat_vec_q4_k_q8_1_sycl(const void * vx, const void * vy, float * dst, const int ncols,
     const int nrows, dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % QK_K == 0);
 
     // Round up to a whole number of subgroup-sized workgroups; out-of-range rows are skipped inside the kernel.
-    constexpr size_t num_subgroups = WARP_SIZE;
+    const size_t num_subgroups = q4_subgroups(1, false);
     const int block_num_y = ceil_div(nrows, GGML_SYCL_MMV_Y * (int) num_subgroups);
     const sycl::range<3> block_nums(1, 1, block_num_y);
     const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, num_subgroups * WARP_SIZE);
@@ -1455,7 +1464,7 @@ static void reorder_mul_mat_vec_q4_k_q8_1_sycl_ncols_impl(
         dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % QK_K == 0);
 
-    constexpr size_t num_subgroups = WARP_SIZE;
+    const size_t num_subgroups = q4_subgroups(ncols_dst, false);
     const int block_num_y = ceil_div(nrows, GGML_SYCL_MMV_Y * (int) num_subgroups * rows_per_sg);
     const sycl::range<3> block_nums(1, 1, block_num_y);
     const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, num_subgroups * WARP_SIZE);
@@ -2140,7 +2149,7 @@ static bool ggml_sycl_mul_mat_vec_q_xmx(int                 device,
         !extra->optimized_feature.reorder) {
         return false;
     }
-    if (src1_ncols < ggml_sycl_xmx_min_cols(src0->type) || src1_ncols > g_ggml_sycl_xmx_max_cols) {
+    if (src1_ncols < ggml_sycl_xmx_min_cols(src0->type, src0->ne[0], src0->ne[1]) || src1_ncols > g_ggml_sycl_xmx_max_cols) {
         return false;
     }
 
@@ -2186,7 +2195,7 @@ bool ggml_sycl_mul_mat_vec_q_glu_xmx(int              device,
     if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU) {
         return false;
     }
-    if (ncols_dst < ggml_sycl_xmx_min_cols(src0_type) || ncols_dst > g_ggml_sycl_xmx_glu_max_cols) {
+    if (ncols_dst < ggml_sycl_xmx_min_cols(src0_type, ncols, nrows) || ncols_dst > g_ggml_sycl_xmx_glu_max_cols) {
         return false;
     }
     if (!ggml_sycl_esimd::xmx_supported(vx, ncols) || !ggml_sycl_esimd::xmx_supported(vgate, ncols) ||
@@ -3171,7 +3180,8 @@ static void launch_mul_mat_vec_q_reorder_glu_impl(const void * vx, const void * 
                                              dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % QK_K == 0);
 
-    constexpr size_t num_subgroups = WARP_SIZE;
+    const size_t num_subgroups = reorder_vec_dot_q_sycl::gtype == GGML_TYPE_Q4_K ?
+                                 q4_subgroups(ncols_dst, true) : WARP_SIZE;
 
     const int            block_num_y = ceil_div(nrows, GGML_SYCL_MMV_Y * (int) num_subgroups * rows_per_sg);
     const sycl::range<3> block_nums(1, 1, block_num_y);

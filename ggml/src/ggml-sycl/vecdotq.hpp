@@ -224,10 +224,18 @@ static __dpct_inline__ float vec_dot_q3_K_q8_1_impl_mmvq(
 #define VDR_Q4_K_Q8_1_MMVQ 2
 
 // contiguous v/x values
+// 0: original, 1: share lane-local integer sums across rows/gate/up, 2: approximate
+// using the FP16 pre-quantization block sum. Mode 2 is for separate accuracy tests.
+#ifndef GGML_SYCL_Q4_SUM_MODE
+#define GGML_SYCL_Q4_SUM_MODE 1
+#endif
+static_assert(GGML_SYCL_Q4_SUM_MODE >= 0 && GGML_SYCL_Q4_SUM_MODE <= 2);
+
+template <int mode = 0>
 static __dpct_inline__ float vec_dot_q4_K_q8_1_impl_vmmq(
     const int *__restrict__ v, const int *__restrict__ u,
     const uint8_t *__restrict__ sc, const uint8_t *__restrict__ m,
-    const sycl::half2 &dm4, const float *__restrict__ d8) {
+    const sycl::half2 &dm4, const float *__restrict__ d8, const float * sums = nullptr) {
 
     float sumf_d = 0.0f;
     float sumf_m = 0.0f;
@@ -240,12 +248,14 @@ static __dpct_inline__ float vec_dot_q4_K_q8_1_impl_vmmq(
         const int dot1 =
             dpct::dp4a(v1i, u[2 * i + 1],
                        dpct::dp4a(v0i, u[2 * i + 0], 0)); // SIMD dot product
-        const int dot2 =
-            dpct::dp4a(0x01010101, u[2 * i + 1],
-                       dpct::dp4a(0x01010101, u[2 * i + 0], 0)); // sum of u
-
         sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);  // multiply constant part of q4_K with sum of q8_1 values
+        if constexpr (mode == 2) {
+            sumf_m += sums[i] * m[i];
+        } else {
+            const int dot2 = mode == 1 ? int(sums[i]) :
+                dpct::dp4a(0x01010101, u[2 * i + 1], dpct::dp4a(0x01010101, u[2 * i], 0));
+            sumf_m += d8[i] * (dot2 * m[i]);
+        }
     }
 
     const sycl::float2 dm4f =
@@ -616,6 +626,7 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q4_K> {
     struct activations {
         int   u[2 * QR4_K];
         float d8[QR4_K];
+        float sums[QR4_K];
     };
 
     __dpct_inline__ static weights load(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
@@ -661,6 +672,13 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q4_K> {
             const int * q8 = (const int *) quant_base_ptr + ((iqs / 2) % 4);
             a.u[2 * i + 0] = q8[0];
             a.u[2 * i + 1] = q8[4];
+            if constexpr (GGML_SYCL_Q4_SUM_MODE == 1) {
+                // Eight signed bytes fit exactly in a float. Preserve the old lane reduction order.
+                a.sums[i] = dpct::dp4a(0x01010101, q8[4], dpct::dp4a(0x01010101, q8[0], 0));
+            } else if constexpr (GGML_SYCL_Q4_SUM_MODE == 2) {
+                // Exactly one of four lanes contributes each entire Q8_1 block.
+                a.sums[i] = (iqs / 2) % 4 == 0 ? float(ds_values[1]) : 0.0f;
+            }
         }
 
         return a;
@@ -670,7 +688,7 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q4_K> {
         const uint8_t * sc = (const uint8_t *) w.aux;
         const uint8_t * m  = sc + 2;
 
-        return vec_dot_q4_K_q8_1_impl_vmmq(w.v, a.u, sc, m, w.dm, a.d8);
+        return vec_dot_q4_K_q8_1_impl_vmmq<GGML_SYCL_Q4_SUM_MODE>(w.v, a.u, sc, m, w.dm, a.d8, a.sums);
     }
 
     __dpct_inline__ static float dot(const weights & w, const int8_t * q8_1_quant_ptr,

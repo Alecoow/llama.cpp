@@ -124,6 +124,10 @@ int g_ggml_sycl_mmid_esimd = 1;
 int g_ggml_sycl_mmvq_wide = 1;
 int g_ggml_sycl_enable_xmx_esimd = 1;
 int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
+int g_sycl_q4_xmx_min = 1;
+int g_sycl_q4_ffn_xmx_min = 1;
+static int g_sycl_q4_bootstrap = 8;
+static int g_sycl_f16_min_mnk = 0;
 int g_ggml_sycl_xmx_glu_max_cols = GGML_SYCL_XMX_GLU_MAX_COLS;
 int g_ggml_sycl_prioritize_dmmv = 0;
 int g_ggml_sycl_xmx_gather_types = GGML_SYCL_XMX_GATHER_TYPES_DEFAULT;
@@ -466,6 +470,11 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_mmvq_wide = ggml_sycl_get_env("GGML_SYCL_MMVQ_WIDE", 1);
         g_ggml_sycl_enable_xmx_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_XMX_ESIMD", 1);
         g_ggml_sycl_xmx_max_cols = std::max(0, ggml_sycl_get_env("GGML_SYCL_XMX_MAX_COLS", GGML_SYCL_XMX_MAX_COLS_DEFAULT));
+        // Beyond eight columns only XMX can consume the full batch in one mat-vec.
+        g_sycl_q4_xmx_min = std::clamp(ggml_sycl_get_env("GGML_SYCL_Q4_XMX_MIN", 1), 1, 9);
+        g_sycl_q4_ffn_xmx_min = std::clamp(ggml_sycl_get_env("GGML_SYCL_Q4_FFN_XMX_MIN", g_sycl_q4_xmx_min), 1, 9);
+        g_sycl_q4_bootstrap = std::clamp(ggml_sycl_get_env("GGML_SYCL_Q4_BOOTSTRAP", 8), 8, 16);
+        g_sycl_f16_min_mnk = std::max(0, ggml_sycl_get_env("GGML_SYCL_F16_DNN_MIN_MNK", 0));
         g_ggml_sycl_xmx_glu_max_cols =
             std::clamp(ggml_sycl_get_env("GGML_SYCL_XMX_GLU_MAX_COLS", GGML_SYCL_XMX_GLU_MAX_COLS), 0, GGML_SYCL_XMX_GLU_MAX_COLS);
         g_ggml_sycl_prioritize_dmmv = ggml_sycl_get_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
@@ -647,6 +656,8 @@ static void ggml_check_sycl() try {
 
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_XMX_ESIMD: %d\n", g_ggml_sycl_enable_xmx_esimd);
         GGML_LOG_INFO("  GGML_SYCL_XMX_MAX_COLS: %d\n", g_ggml_sycl_xmx_max_cols);
+        GGML_LOG_INFO("  Q4_K XMX minimum: %d (FFN %d), bootstrap: %d, FP16 DNN minimum MNK: %d\n",
+                      g_sycl_q4_xmx_min, g_sycl_q4_ffn_xmx_min, g_sycl_q4_bootstrap, g_sycl_f16_min_mnk);
         GGML_LOG_INFO("  GGML_SYCL_XMX_GLU_MAX_COLS: %d\n", g_ggml_sycl_xmx_glu_max_cols);
 
         GGML_LOG_INFO("  GGML_SYCL_PRIORITIZE_DMMV: %d\n", g_ggml_sycl_prioritize_dmmv);
@@ -3478,7 +3489,8 @@ inline void ggml_sycl_op_mul_mat_sycl(
                                          : src0_as_f16.get();
 
 #if GGML_SYCL_DNNL
-        if (g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
+        if (g_ggml_sycl_enable_dnn && int64_t(row_diff) * src1_ncols * ne10 >= g_sycl_f16_min_mnk &&
+            ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
                 DnnlGemmWrapper::row_gemm(ctx,row_diff, src1_ncols , ne10, src0_ptr,
                                      DnnlGemmWrapper::to_dt<sycl::half>(), src1_ptr, DnnlGemmWrapper::to_dt<sycl::half>(),
                                       dst_dd_i, DnnlGemmWrapper::to_dt<float>(), stream);
@@ -5273,13 +5285,28 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
     }
 }
 
+static bool q4_wide_bootstrap(int device, const ggml_tensor * dst) {
+#ifdef GGML_SYCL_MMVQ_HAS_XMX
+    const auto * w = dst->src[0];
+    const auto * x = dst->src[1];
+    return x->ne[1] > MMVQ_MAX_BATCH_SIZE && x->ne[1] <= g_sycl_q4_bootstrap &&
+           x->ne[1] <= g_ggml_sycl_xmx_max_cols && w->type == GGML_TYPE_Q4_K &&
+           x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_is_matrix(w) &&
+           ggml_is_contiguous(w) && ggml_is_matrix(x) && w->ne[0] >= 4 * QK_K &&
+           w->ne[0] % QK_K == 0 && uintptr_t(w->data) % 64 == 0 && ggml_sycl_xmx_enabled(device);
+#else
+    GGML_UNUSED(device);
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
 static bool should_reorder_tensor(ggml_backend_sycl_context& ctx, const ggml_tensor * dst) {
     return g_ggml_sycl_enable_optimize && //allow optimize, controlled by $GGML_SYCL_ENABLE_OPT
            ctx.opt_feature.reorder &&      //allow this device due to good perf, skip the devices with bad perf.
            dst->op == GGML_OP_MUL_MAT &&   //limit to some supported cases of Q4_0, to do for more cases.
-           // ne[1] <= 8 so multi-column decode (spec / MTP verify) also bootstraps the reorder;
-           // all reorderable types have a _switch_ncols kernel.
-           dst->src[1]->ne[1] <= 8 && dst->src[1]->ne[2]==1 && dst->src[1]->ne[3]==1;
+           (dst->src[1]->ne[1] <= MMVQ_MAX_BATCH_SIZE || q4_wide_bootstrap(ctx.device, dst)) &&
+           dst->src[1]->ne[2]==1 && dst->src[1]->ne[3]==1;
 }
 
 static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, const ggml_tensor * /* src1 */,
@@ -5450,7 +5477,12 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
 
     // check data types and tensor shapes for custom matrix multiplication kernels:
     bool use_dequantize_mul_mat_vec = can_use_dequantize_mul_mat_vec(src0, src1, dst);
-    if (src1->ne[1] == 1 && ggml_sycl_xmx_min_cols(src0->type) == 1 && can_use_xmx_batch(ctx.device, src0, src1)) {
+    // A wide first verification otherwise cannot enter XMX until a narrow decode reorders W.
+    // Recheck eligibility below: allocation/reorder can fail, in which case leave GEMM available.
+    if (!split && dst->op == GGML_OP_MUL_MAT && q4_wide_bootstrap(ctx.device, dst)) {
+        opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::MMVQ);
+    }
+    if (src1->ne[1] == 1 && ggml_sycl_xmx_min_cols(src0->type, src0->ne[0], src0->ne[1]) == 1 && can_use_xmx_batch(ctx.device, src0, src1)) {
         use_dequantize_mul_mat_vec = false;
     }
 #ifdef GGML_SYCL_F16
@@ -5661,7 +5693,7 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
 
     // gate and up of one type the XMX kernel handles, it needs the reorder layout like the unfused mmvq path
     if (wg->type == wu->type && ggml_sycl_xmx_supports_type(wu->type) && gate->src[1] == act &&
-        act->ne[1] >= ggml_sycl_xmx_min_cols(wu->type) && act->ne[1] <= g_ggml_sycl_xmx_glu_max_cols) {
+        act->ne[1] >= ggml_sycl_xmx_min_cols(wu->type, wu->ne[0], wu->ne[1]) && act->ne[1] <= g_ggml_sycl_xmx_glu_max_cols) {
         opt_for_reorder(&ctx, wu, act, up, mul_mat_algo::MMVQ);
         opt_for_reorder(&ctx, wg, act, gate, mul_mat_algo::MMVQ);
         if (can_use_xmx_batch(ctx.device, wu, act) && can_use_xmx_batch(ctx.device, wg, act) &&
@@ -7344,7 +7376,7 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
 #ifdef GGML_SYCL_F16
     if ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && ggml_is_contiguous(src0) &&
         ggml_prec_get_acc(dst) == GGML_PREC_UNDEFINED) {
-        return true;
+        return src0->ne[1] * src1->ne[1] * src0->ne[0] >= g_sycl_f16_min_mnk;
     }
 #endif
     // the F32 branch only uses oneDNN for large GEMMs and calls oneMKL directly otherwise
