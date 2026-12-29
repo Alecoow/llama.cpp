@@ -141,6 +141,25 @@ template <typename src_t>
 static void cont_to_f16_sycl(const char * src, sycl::half * dst,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
         size_t nb1, size_t nb2, size_t nb3, dpct::queue_ptr stream) {
+    // oneDNN SDPA is single-sequence. Map the launch directly to its three
+    // nontrivial axes, avoiding several 64-bit divisions per scalar element.
+    static const int vector_io = ggml_sycl_get_env("GGML_SYCL_SDPA_VECTOR_IO", 0);
+    using src4 = sycl::vec<src_t, 4>;
+    using dst4 = sycl::vec<sycl::half, 4>;
+    if (vector_io && ne3 == 1 && ne0 % 4 == 0 &&
+        ((uintptr_t) src | nb1 | nb2) % alignof(src4) == 0 && (uintptr_t) dst % alignof(dst4) == 0) {
+        const size_t width = ne0 / 4;
+        stream->parallel_for(sycl::range<3>(ne2, ne1, width), [=](sycl::id<3> ix) {
+            const src4 v = ((const src4 *) (src + ix[0] * nb2 + ix[1] * nb1))[ix[2]];
+            dst4 result;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                result[i] = (sycl::half) v[i];
+            }
+            ((dst4 *) dst)[(ix[0] * ne1 + ix[1]) * width + ix[2]] = result;
+        });
+        return;
+    }
     const int64_t n = ne0 * ne1 * ne2 * ne3;
     stream->parallel_for(sycl::range<1>(n), [=](sycl::id<1> ix) {
         const int64_t gid = ix[0];
@@ -156,6 +175,17 @@ static void cont_to_f16_sycl(const char * src, sycl::half * dst,
 // oneDNN SDPA out (f16 contiguous [mb,H,q,d]) -> ggml dst (f32 [head_dim,H,n_tok,mb], contiguous).
 static void permute_sdpa_out_sycl(const sycl::half * out, float * dst,
         int64_t mb, int64_t H, int64_t q, int64_t d, dpct::queue_ptr stream) {
+    static const int vector_io = ggml_sycl_get_env("GGML_SYCL_SDPA_VECTOR_IO", 0);
+    if (vector_io && mb == 1 && d % 4 == 0 &&
+        (uintptr_t) out % alignof(sycl::half4) == 0 && (uintptr_t) dst % alignof(sycl::float4) == 0) {
+        const size_t width = d / 4;
+        stream->parallel_for(sycl::range<3>(H, q, width), [=](sycl::id<3> ix) {
+            const auto v = ((const sycl::half4 *) out)[(ix[0] * q + ix[1]) * width + ix[2]];
+            ((sycl::float4 *) dst)[(ix[1] * H + ix[0]) * width + ix[2]] =
+                v.template convert<float, sycl::rounding_mode::automatic>();
+        });
+        return;
+    }
     const int64_t n = mb * H * q * d;
     stream->parallel_for(sycl::range<1>(n), [=](sycl::id<1> ix) {
         const int64_t gid = ix[0];
@@ -167,12 +197,75 @@ static void permute_sdpa_out_sycl(const sycl::half * out, float * dst,
     });
 }
 
-// Build + compile the contiguous-input GQA SDPA graph (MatMul->Divide->[Add]->SoftMax->MatMul), f32 out.
-// The Add node is only present with a mask.
-// Mirrors the hardware-verified scratch/onednn_sdpa_probe.cpp build_gqa (partitions=1, sdp_primitive_kernel_t).
-static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int seq, int d, bool has_mask,
+// Exact GPU verification that an F16 attention mask is pure bottom-right causal:
+// mask[r, c] == 0.0 iff c <= (seq - q) + r, else -inf.
+static bool is_bottom_right_causal_mask_sycl(
+        ggml_backend_sycl_context & ctx, const ggml_tensor * mask, int64_t q, int64_t seq, dpct::queue_ptr stream) {
+    if (!mask || mask->type != GGML_TYPE_F16 || q < 64 || seq < q || seq < 2048 ||
+        mask->nb[0] != sizeof(sycl::half) || mask->nb[1] % sizeof(sycl::half) != 0) {
+        return false;
+    }
+    auto it = ctx.sdpa_causal_cache.find(mask->data);
+    if (it != ctx.sdpa_causal_cache.end()) {
+        return it->second;
+    }
+
+    const sycl::half * m_ptr = (const sycl::half *) mask->data;
+    const int64_t row_elems  = (int64_t) (mask->nb[1] / sizeof(sycl::half));
+    const int64_t diag_off   = seq - q;
+    const int64_t seq4       = (seq + 3) / 4;
+    constexpr int WG         = 256;
+    const size_t  gx         = (size_t) ((seq4 + WG - 1) / WG) * WG;
+
+    ggml_sycl_pool_alloc<int> mismatch_buf(ctx.pool(), 1);
+    int * mismatch_dev = mismatch_buf.get();
+    stream->memset(mismatch_dev, 0, sizeof(int));
+    stream->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>((size_t) q, gx), sycl::range<2>(1, WG)),
+        [=](sycl::nd_item<2> item) {
+            const int64_t r  = (int64_t) item.get_global_id(0);
+            const int64_t c0 = (int64_t) item.get_global_id(1) * 4;
+            if (c0 >= seq) {
+                return;
+            }
+            const sycl::half * row = m_ptr + r * row_elems;
+            const int64_t lim = diag_off + r;
+            bool bad = false;
+            if (c0 + 3 < seq && ((uintptr_t) (row + c0) % 8 == 0)) {
+                const sycl::ushort4 v4 = *reinterpret_cast<const sycl::ushort4 *>(row + c0);
+                const uint16_t raw[4] = { v4[0], v4[1], v4[2], v4[3] };
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const bool want_zero = (c0 + k) <= lim;
+                    // F16 +0.0 is 0x0000, -0.0 is 0x8000, -inf is 0xFC00
+                    const bool ok = want_zero ? ((raw[k] & 0x7FFFu) == 0u) : (raw[k] == 0xFC00u);
+                    bad = bad || !ok;
+                }
+            } else {
+                for (int k = 0; k < 4 && c0 + k < seq; ++k) {
+                    const uint16_t raw = sycl::bit_cast<uint16_t>(row[c0 + k]);
+                    const bool want_zero = (c0 + k) <= lim;
+                    const bool ok = want_zero ? ((raw & 0x7FFFu) == 0u) : (raw == 0xFC00u);
+                    bad = bad || !ok;
+                }
+            }
+            if (bad) {
+                *mismatch_dev = 1;
+            }
+        });
+    int mismatch = 1;
+    stream->memcpy(&mismatch, mismatch_dev, sizeof(int)).wait();
+    const bool is_causal = (mismatch == 0);
+    ctx.sdpa_causal_cache.emplace(mask->data, is_causal);
+    return is_causal;
+}
+
+// Build + compile the contiguous-input GQA SDPA graph, f16 out (f32 converted in permute).
+// mask_mode: 0 = no mask, 1 = explicit f16 mask (Add), 2 = implicit bottom-right causal (GenIndex+Add+Sub+GE+Select).
+static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int seq, int d, int mask_mode,
                                  const std::array<int64_t, 5> & k_str, const std::array<int64_t, 5> & v_str) try {
     using ltype = logical_tensor::layout_type;
+    using ptype = logical_tensor::property_type;
     using dt    = logical_tensor::data_type;
     using ldims = logical_tensor::dims;
     const dt    fi = dt::f32, t = dt::f16;
@@ -190,20 +283,63 @@ static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int 
     bmm1.set_attr<bool>(op::attr::transpose_b, true);          // key is [.., seq, d]
     bmm1.add_inputs({query, key}); bmm1.add_outputs({score});
 
-    auto scale  = logical_tensor(id++, t,  sc,   ltype::strided);
-    auto scaled = logical_tensor(id++, fi, s_sz, ltype::strided);
-    auto sdiv   = op(id++, op::kind::Divide, "scale_div");     // score / (1/kq_scale) == score * kq_scale
-    sdiv.add_inputs({score, scale}); sdiv.add_outputs({scaled});
+    dnnl::graph::graph g(eng.get_kind());
+    g.add_op(bmm1);
 
-    // without a mask the scaled scores feed the softmax directly
-    logical_tensor    mask;
-    logical_tensor    smax_in = scaled;
-    std::optional<op> madd;
-    if (has_mask) {
+    logical_tensor scale;
+    auto scaled = logical_tensor(id++, fi, s_sz, ltype::strided);
+    if (mask_mode == 2) {
+        scale = logical_tensor(id++, fi, 0, ltype::strided, ptype::host_scalar);
+        auto smul = op(id++, op::kind::Multiply, "scale_mul");
+        smul.add_inputs({score, scale}); smul.add_outputs({scaled});
+        g.add_op(smul);
+    } else {
+        scale = logical_tensor(id++, t, sc, ltype::strided);
+        auto sdiv = op(id++, op::kind::Divide, "scale_div");     // score / (1/kq_scale) == score * kq_scale
+        sdiv.add_inputs({score, scale}); sdiv.add_outputs({scaled});
+        g.add_op(sdiv);
+    }
+
+    logical_tensor mask, seq_kv, seq_q, neg_inf;
+    logical_tensor smax_in = scaled;
+    if (mask_mode == 1) {
         mask    = logical_tensor(id++, t,  msk,  ltype::strided);
         smax_in = logical_tensor(id++, fi, s_sz, ltype::strided);
-        madd.emplace(id++, op::kind::Add, "mask_add");
-        madd->add_inputs({scaled, mask}); madd->add_outputs({smax_in});
+        auto madd = op(id++, op::kind::Add, "mask_add");
+        madd.add_inputs({scaled, mask}); madd.add_outputs({smax_in});
+        g.add_op(madd);
+    } else if (mask_mode == 2) {
+        auto row_idx = logical_tensor(id++, dt::s32, s_sz, ltype::strided);
+        auto g_row   = op(id++, op::kind::GenIndex, "gen_index_row");
+        g_row.set_attr<int64_t>(op::attr::axis, -2);
+        g_row.add_inputs({scaled}); g_row.add_outputs({row_idx});
+
+        seq_kv       = logical_tensor(id++, dt::s32, 0, ltype::strided, ptype::host_scalar);
+        auto add_out = logical_tensor(id++, dt::s32, s_sz, ltype::strided);
+        auto m_add   = op(id++, op::kind::Add, "mask_add");
+        m_add.add_inputs({row_idx, seq_kv}); m_add.add_outputs({add_out});
+
+        seq_q        = logical_tensor(id++, dt::s32, 0, ltype::strided, ptype::host_scalar);
+        auto sub_out = logical_tensor(id++, dt::s32, s_sz, ltype::strided);
+        auto m_sub   = op(id++, op::kind::Subtract, "mask_sub");
+        m_sub.add_inputs({add_out, seq_q}); m_sub.add_outputs({sub_out});
+
+        auto col_idx = logical_tensor(id++, dt::s32, s_sz, ltype::strided);
+        auto g_col   = op(id++, op::kind::GenIndex, "gen_index_col");
+        g_col.set_attr<int64_t>(op::attr::axis, -1);
+        g_col.add_inputs({scaled}); g_col.add_outputs({col_idx});
+
+        auto cond    = logical_tensor(id++, dt::boolean, s_sz, ltype::strided);
+        auto m_ge    = op(id++, op::kind::GreaterEqual, "mask_ge");
+        m_ge.add_inputs({sub_out, col_idx}); m_ge.add_outputs({cond});
+
+        neg_inf      = logical_tensor(id++, fi, 0, ltype::strided, ptype::host_scalar);
+        smax_in      = logical_tensor(id++, fi, s_sz, ltype::strided);
+        auto m_sel   = op(id++, op::kind::Select, "mask_select");
+        m_sel.add_inputs({cond, scaled, neg_inf}); m_sel.add_outputs({smax_in});
+
+        g.add_op(g_row); g.add_op(m_add); g.add_op(m_sub);
+        g.add_op(g_col); g.add_op(m_ge);  g.add_op(m_sel);
     }
 
     auto probs  = logical_tensor(id++, t,  s_sz, ltype::strided);
@@ -213,35 +349,31 @@ static sdpa_partition build_sdpa(const engine & eng, int H, int Hkv, int q, int 
     smax.add_inputs({smax_in}); smax.add_outputs({probs});
 
     auto value  = logical_tensor(id++, t,  kv_sz, v_st);
-    // f16 output is REQUIRED to hit sdp_primitive_kernel_t (the systolic micro-kernel); an f32 output
-    // falls to larger_partition_kernel_t which materializes N^2 (confirmed: scratch/onednn_sdpa_kernel_probe.cpp).
-    // converted to the f32 ggml dst in the permute below.
-    auto output = logical_tensor(id++, t,  o_sz, ltype::strided);   // f16 contiguous [mb,Hkv,rep,q,d]
+    auto output = logical_tensor(id++, t,  o_sz, ltype::strided);
     auto bmm2   = op(id++, op::kind::MatMul, "bmm2");
     bmm2.add_inputs({probs, value}); bmm2.add_outputs({output});
 
-    dnnl::graph::graph g(eng.get_kind());
-    g.add_op(bmm1); g.add_op(sdiv);
-    if (madd) {
-        g.add_op(*madd);
-    }
     g.add_op(smax); g.add_op(bmm2);
     g.finalize();
 
     auto parts = g.get_partitions();
     if (parts.size() != 1 || !parts[0].is_supported()) {
         GGML_LOG_WARN("%s: oneDNN did not fuse the SDPA graph; falling back to TILE kernel\n", __func__);
-        return E;   // ok stays false -> caller falls back to TILE
+        return E;
     }
-    E.ins      = parts[0].get_input_ports();
-    E.out      = parts[0].get_output_ports()[0];
-    E.cp       = parts[0].compile(E.ins, {E.out}, eng);
-    E.out      = E.cp.query_logical_tensor(E.out.get_id());
-    E.id_q     = query.get_id(); E.id_k = key.get_id(); E.id_v = value.get_id();
-    E.id_scale = scale.get_id();
-    E.id_mask  = has_mask ? mask.get_id() : 0;
-    E.has_mask = has_mask;
-    E.ok       = true;
+    E.ins        = parts[0].get_input_ports();
+    E.out        = parts[0].get_output_ports()[0];
+    E.cp         = parts[0].compile(E.ins, {E.out}, eng);
+    E.out        = E.cp.query_logical_tensor(E.out.get_id());
+    E.id_q       = query.get_id(); E.id_k = key.get_id(); E.id_v = value.get_id();
+    E.id_scale   = scale.get_id();
+    E.id_mask    = mask_mode == 1 ? mask.get_id() : 0;
+    E.id_seq_kv  = mask_mode == 2 ? seq_kv.get_id() : 0;
+    E.id_seq_q   = mask_mode == 2 ? seq_q.get_id() : 0;
+    E.id_neg_inf = mask_mode == 2 ? neg_inf.get_id() : 0;
+    E.mask_mode  = mask_mode;
+    E.has_mask   = mask_mode == 1;
+    E.ok         = true;
     return E;
 }
 catch (const std::exception & e) {
@@ -387,17 +519,25 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
         outf_ptr = outf_pool->get();
     }
 
-    // compile once per (shape, mask presence, KV strides) in this device's context, reuse across layers/calls.
-    // Stride 2 always repeats stride 1 and stride 4 is always 1, so the key covers every entry that can differ.
-    const bool has_mask = mask != nullptr;
+    static const int implicit_causal_env = ggml_sycl_get_env("GGML_SYCL_SDPA_IMPLICIT_CAUSAL", 0);
+    int mask_mode = 0;
+    if (mask != nullptr) {
+        if (implicit_causal_env && is_bottom_right_causal_mask_sycl(ctx, mask, q, seq, stream)) {
+            mask_mode = 2;
+        } else {
+            mask_mode = 1;
+        }
+    }
+
+    // compile once per (shape, mask mode, KV strides) in this device's context, reuse across layers/calls.
     char keyb[256];
     snprintf(keyb, sizeof(keyb), "%lld:%lld:%lld:%lld:%lld:%d:%lld:%lld:%lld:%lld:%lld:%lld",
-             (long long) H, (long long) Hkv, (long long) q, (long long) seq, (long long) d, (int) has_mask,
+             (long long) H, (long long) Hkv, (long long) q, (long long) seq, (long long) d, mask_mode,
              (long long) k_str[0], (long long) k_str[1], (long long) k_str[3],
              (long long) v_str[0], (long long) v_str[1], (long long) v_str[3]);
     auto it = ctx.sdpa_partitions.find(keyb);
     if (it == ctx.sdpa_partitions.end()) {
-        it = ctx.sdpa_partitions.emplace(keyb, build_sdpa(eng, (int) H, (int) Hkv, (int) q, (int) seq, (int) d, has_mask, k_str, v_str)).first;
+        it = ctx.sdpa_partitions.emplace(keyb, build_sdpa(eng, (int) H, (int) Hkv, (int) q, (int) seq, (int) d, mask_mode, k_str, v_str)).first;
     }
     sdpa_partition & E = it->second;
     if (!E.ok) {
@@ -406,18 +546,36 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
         return;
     }
 
-    auto id2ptr = [&](size_t r) -> void * {
-        if (r == E.id_q)     return Qf_ptr;
-        if (r == E.id_k)     return K_ptr;
-        if (r == E.id_v)     return V_ptr;
-        if (r == E.id_scale) return scale_dev;
-        if (E.has_mask && r == E.id_mask) return (void *) mask->data;
-        return nullptr;
-    };
+    float   sc_host   = kq_scale;
+    int32_t kv_host   = (int32_t) seq;
+    int32_t q_host    = (int32_t) q;
+    float   ninf_host = -INFINITY;
+
     std::vector<tensor> ti;
     ti.reserve(E.ins.size());
     for (auto & lt : E.ins) {
-        ti.emplace_back(lt, eng, id2ptr(lt.get_id()));
+        const size_t r = lt.get_id();
+        if (r == E.id_q) {
+            ti.emplace_back(lt, eng, Qf_ptr);
+        } else if (r == E.id_k) {
+            ti.emplace_back(lt, eng, K_ptr);
+        } else if (r == E.id_v) {
+            ti.emplace_back(lt, eng, V_ptr);
+        } else if (r == E.id_scale) {
+            if (E.mask_mode == 2) {
+                ti.push_back(tensor::make_scalar_tensor(lt, &sc_host));
+            } else {
+                ti.emplace_back(lt, eng, scale_dev);
+            }
+        } else if (E.mask_mode == 1 && r == E.id_mask) {
+            ti.emplace_back(lt, eng, (void *) mask->data);
+        } else if (E.mask_mode == 2 && r == E.id_seq_kv) {
+            ti.push_back(tensor::make_scalar_tensor(lt, &kv_host));
+        } else if (E.mask_mode == 2 && r == E.id_seq_q) {
+            ti.push_back(tensor::make_scalar_tensor(lt, &q_host));
+        } else if (E.mask_mode == 2 && r == E.id_neg_inf) {
+            ti.push_back(tensor::make_scalar_tensor(lt, &ninf_host));
+        }
     }
     tensor to(E.out, eng, outf_ptr);
     E.cp.execute(strm, ti, {to});

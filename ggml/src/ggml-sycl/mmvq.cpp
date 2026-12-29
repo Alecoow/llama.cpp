@@ -2127,6 +2127,8 @@ static bool ggml_sycl_mul_mat_vec_q_xmx_type(ggml_type       type,
             XMX_RUN(xmx_traits_q6_k);
         case GGML_TYPE_Q8_0:
             XMX_RUN(xmx_traits_q8_0);
+        case GGML_TYPE_IQ4_XS:
+            XMX_RUN(xmx_traits_iq4_xs);
         default:
             return false;
     }
@@ -2214,6 +2216,58 @@ bool ggml_sycl_mul_mat_vec_q_glu_xmx(int              device,
                      stride_col_dst, stream);
     return false;
 #endif // GGML_SYCL_MMVQ_HAS_XMX
+}
+
+bool ggml_sycl_mul_mat_vec_q_qkv_xmx(
+    int                device,
+    int                n_mats,
+    const void * const vx[4],
+    float * const      dst[4],
+    const int          nrows[4],
+    const void *       vy,
+    int                ncols,
+    int                ncols_dst,
+    int                stride_col_y_bytes,
+    dpct::queue_ptr    stream) {
+#ifdef GGML_SYCL_MMVQ_HAS_XMX
+    if (n_mats < 2 || n_mats > 4) {
+        return false;
+    }
+    if (!ggml_sycl_xmx_enabled(device) || !ggml_sycl_xmx_supports_type(GGML_TYPE_Q4_K)) {
+        return false;
+    }
+    if (ncols < 4 * QK_K || ncols % QK_K != 0 ||
+        ncols_dst < ggml_sycl_xmx_min_cols(GGML_TYPE_Q4_K, ncols, 0) || ncols_dst > 16 ||
+        ncols_dst > g_ggml_sycl_xmx_max_cols) {
+        return false;
+    }
+    if ((uintptr_t) vy % 64 != 0 || stride_col_y_bytes % 16 != 0) {
+        return false;
+    }
+    ggml_sycl_esimd::xmx_qkv_desc desc = {};
+    desc.n_mats = n_mats;
+    int total_tiles = 0;
+    for (int i = 0; i < n_mats; ++i) {
+        if (!ggml_sycl_esimd::xmx_supported(vx[i], ncols) ||
+            nrows[i] <= 0 || nrows[i] % ggml_sycl_esimd::XMX_ROWS != 0 ||
+            ((uintptr_t) dst[i] % 16) != 0) {
+            return false;
+        }
+        const int nt = nrows[i] / ggml_sycl_esimd::XMX_ROWS;
+        desc.vx[i]    = vx[i];
+        desc.dst[i]   = dst[i];
+        desc.nrows[i] = nrows[i];
+        desc.tile0[i] = total_tiles;
+        total_tiles  += nt;
+        desc.t_end[i] = total_tiles;
+    }
+    ggml_sycl_esimd::xmx_mul_mat_qkv_ncols(desc, total_tiles, (const char *) vy, ncols, ncols_dst,
+                                           stride_col_y_bytes, stream);
+    return true;
+#else
+    GGML_UNUSED_VARS(device, n_mats, vx, dst, nrows, vy, ncols, ncols_dst, stride_col_y_bytes, stream);
+    return false;
+#endif
 }
 
 void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,

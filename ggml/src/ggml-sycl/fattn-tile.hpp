@@ -1120,6 +1120,21 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
         return;
     }
 
+    if constexpr (DKQ == 128 && DV == 128 && ncols2 == 8 && !bias_indexed) {
+        // Match the one-query FP16 decode geometry during speculative verification.
+        // Each query has its own tile, so no padding or duplicate KV writes are needed.
+        static const int fixed = ggml_sycl_get_env("GGML_SYCL_GQA16_FIXED_TILE", 0);
+        if (fixed && Q->ne[1] <= 16 && Q->ne[2] == 32 && Q->ne[3] == 1 &&
+            dst->src[1]->ne[2] == 2 && dst->src[1]->type == GGML_TYPE_F16 &&
+            dst->src[2]->type == GGML_TYPE_F16) {
+            const int nwarps = ggml_sycl_fattn_tile_get_nthreads(DKQ, DV, 8, cc) / warp_size;
+            const int nbatch = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, 8, cc);
+            launch_fattn<DV, 1, 8, flash_attn_tile<DKQ, DV, 1, 8, use_logit_softcap, warp_size>, warp_size>
+                (ctx, dst, nwarps, nbytes_shared, nbatch, true, true, false);
+            return;
+        }
+    }
+
     if (DV < 512 && Q->ne[1] < 32) {
         if constexpr (ncols2 <= 32) {
             if (Q->ne[1] > 16/ncols2) {

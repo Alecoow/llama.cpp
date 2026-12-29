@@ -652,6 +652,8 @@ template <bool SR, int NC_WIDE, xmx_scale_kind KIND> struct xmx_traits_base {
     static constexpr bool has_min    = KIND == xmx_scale_kind::min;
     static constexpr bool plain      = KIND == xmx_scale_kind::plain;
     static constexpr bool min16      = KIND == xmx_scale_kind::min16;
+    static constexpr int  slm_bytes  = 0;
+    static ESIMD_INLINE void init_slm(int, int, int) {}
 };
 
 // The part of a context every quant type shares: the last row (the clamp of 2D loads), this thread's first row and
@@ -876,10 +878,18 @@ template <bool QH, bool SR> struct xmx_traits_q45_k : xmx_traits_base<SR, QH ? 1
         using namespace sycl::ext::intel::esimd;
         scales_t           s;
         simd<uint32_t, 16> bi = rows * c.bpr + sb;
-        simd<uint32_t, 16> w0, w1, w2;
-        xmx_load_sc12(c.sc, bi, w0, w1, w2);
-        simd<float, 16> d, dmin;
-        xmx_load_dm(c.dm, bi, d, dmin);
+        // The reordered Q4_K/Q5_K planes have 12 and 4 bytes per block.
+        // Gather exactly three dwords (never an extra channel at the tail),
+        // then read both fp16 factors as one dword. No arithmetic on half data.
+        simd<uint32_t, 48> words = gather_rgba<rgba_channel_mask::BGR>(
+            (const uint32_t *) c.sc, simd<uint32_t, 16>(bi * 12));
+        const simd<uint32_t, 16> w0 = words.template select<16, 1>(0);
+        const simd<uint32_t, 16> w1 = words.template select<16, 1>(16);
+        const simd<uint32_t, 16> w2 = words.template select<16, 1>(32);
+        simd<uint32_t, 16> factors = gather<uint32_t, 16>((const uint32_t *) c.dm, bi * 4);
+        simd<sycl::half, 32> halves = factors.template bit_cast_view<sycl::half>();
+        const auto d    = convert<float>(simd<sycl::half, 16>(halves.template select<16, 2>(0)));
+        const auto dmin = convert<float>(simd<sycl::half, 16>(halves.template select<16, 2>(1)));
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int          jj = j % 4;
@@ -1005,8 +1015,11 @@ template <bool SR> struct xmx_traits_q8_0 : xmx_traits_base<SR, 16, xmx_scale_ki
         scales_t           s;
         simd<uint32_t, 16> blk = (rows * c.bpr + sb) * (QK_K / QK8_0);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            s.d.v[j] = convert<float>(gather<sycl::half, 16>(c.dh, (blk + j) * (uint32_t) sizeof(sycl::half)));
+        for (int j = 0; j < 4; ++j) {
+            simd<uint32_t, 16> pair = gather<uint32_t, 16>((const uint32_t *) c.dh, (blk + 2 * j) * 2u);
+            simd<sycl::half, 32> h  = pair.template bit_cast_view<sycl::half>();
+            s.d.v[2 * j + 0]        = convert<float>(simd<sycl::half, 16>(h.template select<16, 2>(0)));
+            s.d.v[2 * j + 1]        = convert<float>(simd<sycl::half, 16>(h.template select<16, 2>(1)));
         }
         return s;
     }
@@ -1025,6 +1038,98 @@ template <bool SR> struct xmx_traits_q8_0 : xmx_traits_base<SR, 16, xmx_scale_ki
     }
 
     static ESIMD_INLINE simd<uint32_t, 128> unpack(const part_t & p, int g, int /*part*/) { return p.q[g]; }
+};
+
+// IQ4_XS reorder layout: [qs: nb*128] [meta: nb*8 (d:f16, scales_h:u16, scales_l:u32)]
+// group j of 32: 16 bytes of qs; byte l holds k=l (low nibble) and k=16+l (high nibble)
+// indexed into kvalues_iq4nl (signed int8 codebook); scale is d * (ls - 32).
+template <bool SR> struct xmx_traits_iq4_xs : xmx_traits_base<SR, 16, xmx_scale_kind::plain> {
+    static constexpr int slm_bytes = 256 * sizeof(uint32_t);
+
+    static ESIMD_INLINE void init_slm(int base_off, int lid, int ks) {
+        using namespace sycl::ext::intel::esimd;
+        simd<uint32_t, 16> lo;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            lo[i] = (uint32_t) (uint8_t) kvalues_iq4nl[i];
+        }
+        for (int hi = lid; hi < 16; hi += ks) {
+            slm_block_store<uint32_t, 16>(
+                base_off + hi * 64,
+                lo | (((uint32_t) (uint8_t) kvalues_iq4nl[hi]) << 8));
+        }
+    }
+
+    struct ctx : xmx_ctx_base {
+        const uint8_t * qs;
+        const uint8_t * meta;
+        unsigned        pq;
+    };
+
+    static ESIMD_INLINE ctx make(const void * vx, int nrows, int bpr, int row0) {
+        const size_t nb = (size_t) nrows * bpr;
+        ctx          c;
+        xmx_ctx_init(c, nrows, bpr, row0);
+        c.qs   = (const uint8_t *) vx;
+        c.meta = c.qs + nb * (QK_K / 2);
+        c.pq   = xmx_pitch(bpr, QK_K / 2);
+        return c;
+    }
+
+    struct scales_t {
+        xmx_row_scales<8> d;
+    };
+
+    template <typename HW>
+    static ESIMD_INLINE scales_t load_scales(const ctx & c, int sb, const simd<uint32_t, 16> & rows) {
+        using namespace sycl::ext::intel::esimd;
+        scales_t           s;
+        simd<uint32_t, 16> bi = rows * c.bpr + sb;
+        // Each meta record is 8 bytes: [d:f16 | scales_h:u16 | scales_l:u32].
+        simd<uint64_t, 16> rec = gather<uint64_t, 16>((const uint64_t *) c.meta, bi * 8u);
+        auto               w32 = rec.template bit_cast_view<uint32_t>();
+        simd<uint32_t, 16> w0  = w32.template select<16, 2>(0);
+        simd<uint32_t, 16> w1  = w32.template select<16, 2>(1);
+        auto               h16 = w0.template bit_cast_view<sycl::half>();
+        simd<float, 16>    dv  = convert<float>(simd<sycl::half, 16>(h16.template select<16, 2>(0)));
+        simd<uint32_t, 16> sh  = w0 >> 16;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            simd<uint32_t, 16> ls = ((w1 >> (4 * j)) & 0xFu) | (((sh >> (2 * j)) & 3u) << 4);
+            s.d.v[j]              = dv * convert<float>(simd<int, 16>(ls) - 32);
+        }
+        return s;
+    }
+
+    struct part_t {
+        simd<uint32_t, 128> a, b;
+    };
+
+    template <typename HW> static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
+        part_t p;
+        p.a = xmx_load_t<HW, 8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16, c.row0);
+        p.b = xmx_load_t<HW, 8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16 + 8, c.row0);
+        return p;
+    }
+
+    static ESIMD_INLINE simd<uint32_t, 128> unpack(const part_t & p, int g, int /*part*/, int lut_off = 0) {
+        using namespace sycl::ext::intel::esimd;
+        simd<uint32_t, 128> src = (g < 2) ? p.a : p.b;
+        simd<uint32_t, 64>  q   = src.template select<64, 1>((g & 1) * 64);
+        simd<uint32_t, 64>          lo  = 0u;
+        simd<uint32_t, 64>          hi  = 0u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            simd<uint32_t, 64> off = lut_off + (((q >> (8 * j)) & 0xFFu) << 2);
+            simd<uint32_t, 64> lut = slm_gather<uint32_t, 64>(off);
+            lo |= (lut & 0xFFu) << (8 * j);
+            hi |= ((lut >> 8) & 0xFFu) << (8 * j);
+        }
+        simd<uint32_t, 128> res;
+        res.template select<64, 1>(0)  = lo;
+        res.template select<64, 1>(64) = hi;
+        return res;
+    }
 };
 
 template <bool SR> using xmx_traits_q4_k = xmx_traits_q45_k<false, SR>;
@@ -1051,17 +1156,23 @@ ESIMD_INLINE simd<float, RC * NT> xmx_term(const simd<int8_t, 512> &    B,
 }
 
 // one group of 32 of one weight set, accumulated into Cf for all the columns of the tile
-template <typename T, int NC, typename A2T, typename D8T>
+// SUM_MODE (for T::has_min only):
+//   0 = exact second DPAS with all-ones weight matrix (original)
+//   1 = exact int32 sum of A per column without Ol register or second DPAS
+//   2 = use precomputed FP16 activation sum s from block_q8_1.ds.y (no Ol, no second DPAS)
+template <typename T, int NC, int SUM_MODE = 0, typename A2T, typename D8T, typename S8T>
 ESIMD_INLINE void xmx_group(simd<float, NC * XMX_ROWS> & Cf,
                             const typename T::part_t &   pd,
                             typename T::scales_t &       sc,
                             A2T &                        A2,
                             D8T &                        d8f,
+                            S8T &                        s8f,
                             simd<int8_t, 512> &          Bl,
                             simd<int8_t, 512> &          Bh,
                             const simd<int8_t, 512> &    Ol,
                             const int                    g,
-                            const int                    part) {
+                            const int                    part,
+                            const int                    lut_off = 0) {
     using namespace sycl::ext::intel::esimd;
 
     constexpr int  NT    = XMX_ROWS;
@@ -1072,7 +1183,12 @@ ESIMD_INLINE void xmx_group(simd<float, NC * XMX_ROWS> & Cf,
 
     const int gi = 4 * part + g;
 
-    simd<uint32_t, 128> x = T::unpack(pd, g, part);
+    simd<uint32_t, 128> x;
+    if constexpr (T::slm_bytes > 0) {
+        x = T::unpack(pd, g, part, lut_off);
+    } else {
+        x = T::unpack(pd, g, part);
+    }
     simd<int8_t, 512>   B = x.template bit_cast_view<int8_t>();
     if constexpr (split) {
         Bl.template select<256, 1>(0)   = B.template select<256, 1>(0);
@@ -1125,18 +1241,44 @@ ESIMD_INLINE void xmx_group(simd<float, NC * XMX_ROWS> & Cf,
             d8f[b].template select<RC, RC == 1 ? 1 : 8>(gi).template replicate_vs_w_hs<RC, 1, NT, 0>(0);
         auto Cb = Cf.template select<RC * NT, 1>(b * RC * NT);
 
-        simd<float, RC * NT> z;
-        if constexpr (T::plain) {
-            z = xmx_term<RC, NT>(B, A, rd);
-        } else if constexpr (T::has_min) {
-            // the second DPAS (all ones against the activations) is the exact integer sum of the activations
-            z = xmx_term<RC, NT>(B, A, rd) - xmx_term<RC, NT>(Ol, A, rm);
-        } else if constexpr (T::min16) {
-            z = xmx_term<RC, NT>(Bs, A, sc.d) - xmx_term<RC, NT>(Bm, A, sc.dmin);
+        if constexpr (T::has_min && SUM_MODE == 2) {
+            simd<float, RC * NT> s8r =
+                s8f[b].template select<RC, RC == 1 ? 1 : 8>(gi).template replicate_vs_w_hs<RC, 1, NT, 0>(0);
+            Cb += xmx_term<RC, NT>(B, A, rd) * d8r - s8r * rm.template replicate<RC>();
+        } else if constexpr (T::has_min && SUM_MODE == 1) {
+            // Exact per-column int32 sum of the 32 signed activation bytes (no Ol register, no second DPAS).
+            auto                  Am  = A.template bit_cast_view<int8_t, RC, 32>();
+            simd<int16_t, RC * 16> s16 = convert<int16_t>(simd<int8_t, RC * 16>(Am.template select<RC, 1, 16, 1>(0, 0))) +
+                                         convert<int16_t>(simd<int8_t, RC * 16>(Am.template select<RC, 1, 16, 1>(0, 16)));
+            auto                  sm16 = s16.template bit_cast_view<int16_t, RC, 16>();
+            simd<int16_t, RC * 8> s8   = simd<int16_t, RC * 8>(sm16.template select<RC, 1, 8, 1>(0, 0)) +
+                                         simd<int16_t, RC * 8>(sm16.template select<RC, 1, 8, 1>(0, 8));
+            auto                  sm8  = s8.template bit_cast_view<int16_t, RC, 8>();
+            simd<int16_t, RC * 4> s4   = simd<int16_t, RC * 4>(sm8.template select<RC, 1, 4, 1>(0, 0)) +
+                                         simd<int16_t, RC * 4>(sm8.template select<RC, 1, 4, 1>(0, 4));
+            auto                  sm4  = s4.template bit_cast_view<int16_t, RC, 4>();
+            simd<int16_t, RC * 2> s2   = simd<int16_t, RC * 2>(sm4.template select<RC, 1, 2, 1>(0, 0)) +
+                                         simd<int16_t, RC * 2>(sm4.template select<RC, 1, 2, 1>(0, 2));
+            auto                  sm2  = s2.template bit_cast_view<int16_t, RC, 2>();
+            simd<int16_t, RC>     as   = simd<int16_t, RC>(sm2.template select<RC, 1, 1, 1>(0, 0)) +
+                                         simd<int16_t, RC>(sm2.template select<RC, 1, 1, 1>(0, 1));
+            simd<float, RC * NT>  asr  = convert<float>(as).template replicate_vs_w_hs<RC, 1, NT, 0>(0);
+            simd<float, RC * NT>  z    = xmx_term<RC, NT>(B, A, rd) - asr * rm.template replicate<RC>();
+            Cb += z * d8r;
         } else {
-            z = xmx_term<RC, NT>(Bl, A, rs0) + xmx_term<RC, NT>(Bh, A, rs1);
+            simd<float, RC * NT> z;
+            if constexpr (T::plain) {
+                z = xmx_term<RC, NT>(B, A, rd);
+            } else if constexpr (T::has_min) {
+                // the second DPAS (all ones against the activations) is the exact integer sum of the activations
+                z = xmx_term<RC, NT>(B, A, rd) - xmx_term<RC, NT>(Ol, A, rm);
+            } else if constexpr (T::min16) {
+                z = xmx_term<RC, NT>(Bs, A, sc.d) - xmx_term<RC, NT>(Bm, A, sc.dmin);
+            } else {
+                z = xmx_term<RC, NT>(Bl, A, rs0) + xmx_term<RC, NT>(Bh, A, rs1);
+            }
+            Cb += z * d8r;
         }
-        Cb += z * d8r;
     }
 }
 
@@ -1157,7 +1299,7 @@ template <int N> ESIMD_INLINE simd<float, N> xmx_glu_act(const simd<float, N> & 
 // weights instead, zeros in B drop the other half of K.
 // KS is the most threads that split K for one tile, the launch may use fewer.
 // FUSED computes up * act(gate) from the weights vx (up) and vg (gate), reading the activations once.
-template <typename HW, typename T, int NC, int KS, bool FUSED>
+template <typename HW, typename T, int NC, int KS, bool FUSED, int SUM_MODE = 0>
 ESIMD_INLINE void xmx_mul_mat(const void * vx,
                               const void * vg,
                               const char * vy,
@@ -1170,7 +1312,8 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
                               const int    glu_op,
                               const int    tile,
                               const int    lid,
-                              const int    ks) {
+                              const int    ks,
+                              const int    parallel_reduce) {
     using namespace sycl::ext::intel::esimd;
     namespace xmx = ggml_sycl_xmx::esimd;
     // the weights are the 16-column B operand of one dpas (xmx_term): Xe2's width
@@ -1182,8 +1325,16 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
     constexpr int  N_ACC = FUSED ? 2 : 1;
     constexpr bool pair  = (RC * 32) % 64 == 0;  // a block of RC rows fills whole registers
 
-    if constexpr (KS > 1) {
-        slm_init<N_ACC * KS * NC * NT * sizeof(float)>();
+    constexpr int slm_red_bytes = KS > 1 ? N_ACC * KS * NC * NT * (int) sizeof(float) : 0;
+    constexpr int slm_lut_off   = slm_red_bytes;
+    if constexpr (slm_red_bytes + T::slm_bytes > 0) {
+        slm_init<slm_red_bytes + T::slm_bytes>();
+    }
+    if constexpr (T::slm_bytes > 0) {
+        T::init_slm(slm_lut_off, lid, ks);
+        if constexpr (KS > 1) {
+            barrier();
+        }
     }
 
     const int  bpr  = ncols / QK_K;
@@ -1209,7 +1360,7 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
     simd<int8_t, 512>    Bl  = int8_t(0);
     simd<int8_t, 512>    Bh  = int8_t(0);
     simd<int8_t, 512>    Ol  = int8_t(0);
-    if constexpr (T::has_min) {
+    if constexpr (T::has_min && SUM_MODE == 0) {
         Ol = int8_t(1);
     }
 
@@ -1220,14 +1371,18 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
             scg = T::template load_scales<HW>(cg, sb, rows);
         }
 
-        // d of the 8 groups of the super-block, [column * 8 + group]
+        // d (and s when SUM_MODE == 2) of the 8 groups of the super-block, [column * 8 + group]
         simd<float, 8 * RC> d8f[NB];
+        simd<float, 8 * RC> s8f[NB];
 #pragma unroll
         for (int b = 0; b < NB; ++b) {
             simd<uint32_t, 8 * RC> ds =
                 xmx::load_2d<HW, uint32_t, 8, RC, 1, false, false>(yd, ydw, yh, yp, sb * 8, b * RC);
             simd<sycl::half, 16 * RC> dh = ds.template bit_cast_view<sycl::half>();
             d8f[b]                       = convert<float>(simd<sycl::half, 8 * RC>(dh.template select<8 * RC, 2>(0)));
+            if constexpr (T::has_min && SUM_MODE == 2) {
+                s8f[b]                   = convert<float>(simd<sycl::half, 8 * RC>(dh.template select<8 * RC, 2>(1)));
+            }
         }
 
 #pragma unroll
@@ -1259,9 +1414,9 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
                     }
                 }
 
-                xmx_group<T, NC>(Cf, pd, sc, A2, d8f, Bl, Bh, Ol, g, part);
+                xmx_group<T, NC, SUM_MODE>(Cf, pd, sc, A2, d8f, s8f, Bl, Bh, Ol, g, part, slm_lut_off);
                 if constexpr (FUSED) {
-                    xmx_group<T, NC>(Cfg, pdg, scg, A2, d8f, Bl, Bh, Ol, g, part);
+                    xmx_group<T, NC, SUM_MODE>(Cfg, pdg, scg, A2, d8f, s8f, Bl, Bh, Ol, g, part, slm_lut_off);
                 }
             }
         }
@@ -1273,6 +1428,48 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
             slm_block_store<float, NC * NT>((KS + lid) * NC * NT * sizeof(float), Cfg);
         }
         barrier();
+        if constexpr (NC == 8 && (std::is_same_v<T, xmx_traits_q4_k<false>> || std::is_same_v<T, xmx_traits_q5_k<false>>)) {
+            // Mode 2: 2 threads per live column (8 floats each, 32-byte aligned).
+            // Mode 1: 1 thread per live column (16 floats each).
+            if (parallel_reduce == 2 && ks >= ncv * 2 && row0 + NT <= nrows && ldd % 4 == 0 && (uintptr_t) dst % 16 == 0) {
+                if (lid < ncv * 2) {
+                    const int col  = lid >> 1;
+                    const int half = lid & 1;
+                    simd<float, 8> up   = 0.0f;
+                    simd<float, 8> gate = 0.0f;
+#pragma unroll 4
+                    for (int j = 0; j < ks; ++j) {
+                        up += slm_block_load<float, 8>((j * NC * NT + col * NT + half * 8) * sizeof(float));
+                        if constexpr (FUSED) {
+                            gate += slm_block_load<float, 8>(((KS + j) * NC * NT + col * NT + half * 8) * sizeof(float));
+                        }
+                    }
+                    if constexpr (FUSED) {
+                        up *= xmx_glu_act<8>(gate, glu_op);
+                    }
+                    block_store<float, 8>(dst + (size_t) col * ldd + row0 + half * 8, up);
+                }
+                return;
+            }
+            if (parallel_reduce == 1 && ks >= ncv && row0 + NT <= nrows && ldd % 4 == 0 && (uintptr_t) dst % 16 == 0) {
+                if (lid < ncv) {
+                    simd<float, NT> up = 0.0f;
+                    simd<float, NT> gate = 0.0f;
+#pragma unroll 4
+                    for (int j = 0; j < ks; ++j) {
+                        up += slm_block_load<float, NT>((j * NC + lid) * NT * sizeof(float));
+                        if constexpr (FUSED) {
+                            gate += slm_block_load<float, NT>(((KS + j) * NC + lid) * NT * sizeof(float));
+                        }
+                    }
+                    if constexpr (FUSED) {
+                        up *= xmx_glu_act<NT>(gate, glu_op);
+                    }
+                    block_store<float, NT>(dst + (size_t) lid * ldd + row0, up);
+                }
+                return;
+            }
+        }
         if (lid != 0) {
             return;
         }
@@ -1294,7 +1491,7 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
     if (row0 + NT <= nrows && ldd % 4 == 0 && (uintptr_t) dst % 16 == 0) {
 #pragma unroll
         for (int m = 0; m < NC; ++m) {
-            if (NC <= 8 || m < ncv) {
+            if (m < ncv) {
                 block_store<float, NT>(dst + (size_t) m * ldd + row0, Cf.template select<NT, 1>(m * NT));
             }
         }
@@ -1304,7 +1501,7 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
         simd_mask<NT>      in_rows = (lane + row0) < (uint32_t) nrows;
 #pragma unroll
         for (int m = 0; m < NC; ++m) {
-            if (NC <= 8 || m < ncv) {
+            if (m < ncv) {
                 scatter<float, NT>(dst + (size_t) m * ldd + row0, lane * (uint32_t) sizeof(float),
                                    Cf.template select<NT, 1>(m * NT), in_rows);
             }
@@ -1329,17 +1526,95 @@ static void xmx_mul_mat_launch_ks(const void *    vx,
     GGML_ASSERT(ncols % QK_K == 0);
     const size_t n_tiles = (nrows + XMX_ROWS - 1) / XMX_ROWS;
     const int    bpr     = ncols / QK_K;
-    const int    rounds  = (bpr + KS_MAX - 1) / KS_MAX;
+    int limit = KS_MAX;
+    if constexpr (std::is_same_v<T, xmx_traits_q4_k<false>> && NC <= 8) {
+        // Bound workgroup size without increasing scratch or changing the DPAS data format.
+        static const int cap = ggml_sycl_get_env("GGML_SYCL_Q4_KS", 0);
+        if (cap > 0 && (ncols == 6656 || ncols == 19968 || ncols == 4096)) {
+            limit = std::min(cap, KS_MAX);
+        }
+    }
+    const int    rounds  = (bpr + limit - 1) / limit;
     const int    ks      = (bpr + rounds - 1) / rounds;
+    int parallel_reduce = 0;
+    if constexpr (NC == 8 && (std::is_same_v<T, xmx_traits_q4_k<false>> || std::is_same_v<T, xmx_traits_q5_k<false>>)) {
+        static const int enabled = ggml_sycl_get_env("GGML_SYCL_Q4_PARALLEL_REDUCE", 0);
+        if (enabled > 0 && (ncols == 6656 || ncols == 19968 || ncols == 4096 || ncols == 5120 || ncols == 17408 || ncols == 6144)) {
+            parallel_reduce = enabled;
+        }
+    }
+    constexpr int base_grf = xmx_grf<T, NC, FUSED>();
+    if constexpr (T::has_min) {
+        static const int sum_mode_raw   = ggml_sycl_get_env("GGML_SYCL_XMX_SUM_MODE", 0);
+        static const int sum_mode_fused = ggml_sycl_get_env("GGML_SYCL_XMX_SUM_MODE_FUSED", 0);
+        static const int grf128         = ggml_sycl_get_env("GGML_SYCL_Q4_GRF128", 0);
+        const int        sum_mode       = FUSED ? sum_mode_fused : sum_mode_raw;
+        if (sum_mode == 2) {
+            if constexpr (!FUSED && NC <= 8 && base_grf == 256) {
+                if (grf128) {
+                    stream->submit([&](sycl::handler & cgh) {
+                        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(n_tiles * ks), sycl::range<1>(ks)),
+                                         sycl::ext::oneapi::experimental::properties{
+                                             sycl::ext::intel::experimental::grf_size<128> },
+                                         [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                                             xmx_mul_mat<HW, T, NC, KS_MAX, FUSED, 2>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes,
+                                                                                      ldd, glu_op, (int) it.get_group(0),
+                                                                                      (int) it.get_local_id(0), ks, parallel_reduce);
+                                         });
+                    });
+                    return;
+                }
+            }
+            stream->submit([&](sycl::handler & cgh) {
+                cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(n_tiles * ks), sycl::range<1>(ks)),
+                                 sycl::ext::oneapi::experimental::properties{
+                                     sycl::ext::intel::experimental::grf_size<base_grf> },
+                                 [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                                     xmx_mul_mat<HW, T, NC, KS_MAX, FUSED, 2>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes,
+                                                                              ldd, glu_op, (int) it.get_group(0),
+                                                                              (int) it.get_local_id(0), ks, parallel_reduce);
+                                 });
+            });
+            return;
+        }
+        if (sum_mode == 1) {
+            if constexpr (!FUSED && NC <= 8 && base_grf == 256) {
+                if (grf128) {
+                    stream->submit([&](sycl::handler & cgh) {
+                        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(n_tiles * ks), sycl::range<1>(ks)),
+                                         sycl::ext::oneapi::experimental::properties{
+                                             sycl::ext::intel::experimental::grf_size<128> },
+                                         [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                                             xmx_mul_mat<HW, T, NC, KS_MAX, FUSED, 1>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes,
+                                                                                      ldd, glu_op, (int) it.get_group(0),
+                                                                                      (int) it.get_local_id(0), ks, parallel_reduce);
+                                         });
+                    });
+                    return;
+                }
+            }
+            stream->submit([&](sycl::handler & cgh) {
+                cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(n_tiles * ks), sycl::range<1>(ks)),
+                                 sycl::ext::oneapi::experimental::properties{
+                                     sycl::ext::intel::experimental::grf_size<base_grf> },
+                                 [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                                     xmx_mul_mat<HW, T, NC, KS_MAX, FUSED, 1>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes,
+                                                                              ldd, glu_op, (int) it.get_group(0),
+                                                                              (int) it.get_local_id(0), ks, parallel_reduce);
+                                 });
+            });
+            return;
+        }
+    }
     stream->submit([&](sycl::handler & cgh) {
         // TODO: This deprecated form of parallel_for is used due to bug. Review if still needed.
         cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(n_tiles * ks), sycl::range<1>(ks)),
                          sycl::ext::oneapi::experimental::properties{
-                             sycl::ext::intel::experimental::grf_size<xmx_grf<T, NC, FUSED>()> },
+                             sycl::ext::intel::experimental::grf_size<base_grf> },
                          [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
-                             xmx_mul_mat<HW, T, NC, KS_MAX, FUSED>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes,
-                                                                   ldd, glu_op, (int) it.get_group(0),
-                                                                   (int) it.get_local_id(0), ks);
+                             xmx_mul_mat<HW, T, NC, KS_MAX, FUSED, 0>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes,
+                                                                      ldd, glu_op, (int) it.get_group(0),
+                                                                      (int) it.get_local_id(0), ks, parallel_reduce);
                          });
     });
 }
@@ -1376,12 +1651,27 @@ static void xmx_mul_mat_ncols(const void *    vx,
                               const int       ldd,
                               const int       glu_op,
                               dpct::queue_ptr stream) {
-    constexpr int chunk_max = FUSED ? XMX_FUSED_CHUNK : XMX_CHUNK;
+    int chunk_max = FUSED ? XMX_FUSED_CHUNK : XMX_CHUNK;
+    bool fixed = false;
+    if constexpr (std::is_same_v<T, xmx_traits_q4_k<false>>) {
+        static const int width = ggml_sycl_get_env("GGML_SYCL_Q4_VERIFY_TILE", 0);
+        if ((width == 4 || width == 8) && ncols_dst <= 16 &&
+            (ncols == 6656 || ncols == 19968 || ncols == 4096)) {
+            // Reuse exactly the same DPAS shape and K partition for decode and
+            // verification. The 2D loads use ncv for bounds and zero-pad the tail.
+            chunk_max = width;
+            static const int adaptive = ggml_sycl_get_env("GGML_SYCL_Q4_ADAPTIVE_TILE", 0);
+            if (adaptive && ncols_dst <= 4) {
+                chunk_max = 4;
+            }
+            fixed = true;
+        }
+    }
     for (int c0 = 0; c0 < ncols_dst; c0 += chunk_max) {
         const int    n  = std::min(chunk_max, ncols_dst - c0);
         const char * y  = vy + (size_t) c0 * stride_y_bytes;
         float *      d  = dst + (size_t) c0 * ldd;
-        const int    nc = n > 32 ? 64 : (n > 16 ? 32 : (n > 8 ? 16 : n));
+        const int    nc = fixed ? chunk_max : (n > 32 ? 64 : (n > 16 ? 32 : (n > 8 ? 16 : n)));
         switch (nc) {
 #define XMX_CASE(N)                                                                                              \
     case N:                                                                                                      \
@@ -1409,6 +1699,211 @@ static void xmx_mul_mat_ncols(const void *    vx,
 #undef XMX_CASE_WIDE
             default:
                 GGML_ABORT("unsupported ncols_dst=%d for XMX MMV", n);
+        }
+    }
+}
+
+// Multi-output Q4_K XMX mat-vec sharing a single pre-quantized q8_1 activation buffer (e.g. Q+K+V or Q+K+V+gate).
+// Every matrix shares ncols, has nrows % XMX_ROWS == 0, contiguous dst (ldd == nrows), and reordered SoA weights.
+struct xmx_qkv_desc {
+    const void * vx[4];
+    float *      dst[4];
+    int          nrows[4];
+    int          tile0[4];
+    int          t_end[4];
+    int          n_mats;
+};
+
+template <typename HW, int NC, int KS_MAX>
+ESIMD_INLINE void xmx_mul_mat_qkv_kernel(xmx_qkv_desc desc,
+                                         const char * vy,
+                                         const int    ncols,
+                                         const int    ncv,
+                                         const int    stride_y_bytes,
+                                         const int    tile,
+                                         const int    lid,
+                                         const int    ks) {
+    using namespace sycl::ext::intel::esimd;
+    namespace xmx = ggml_sycl_xmx::esimd;
+    using T = xmx_traits_q4_k<false>;
+    static_assert(HW::dpas_width == XMX_ROWS, "the XMX mat-vec is built for a 16-wide dpas");
+
+    int ti = 0;
+    if (desc.n_mats > 1 && tile >= desc.t_end[0]) ti = 1;
+    if (desc.n_mats > 2 && tile >= desc.t_end[1]) ti = 2;
+    if (desc.n_mats > 3 && tile >= desc.t_end[2]) ti = 3;
+
+    const void * vx    = desc.vx[ti];
+    float *      dst   = desc.dst[ti];
+    const int    nrows = desc.nrows[ti];
+    const int    ldd   = nrows;
+    const int    row0  = (tile - desc.tile0[ti]) * XMX_ROWS;
+
+    constexpr int  NT   = XMX_ROWS;
+    constexpr int  RC   = NC < 8 ? NC : 8;
+    constexpr int  NB   = NC / RC;
+    constexpr bool pair = (RC * 32) % 64 == 0;
+
+    constexpr int slm_red_bytes = KS_MAX > 1 ? KS_MAX * NC * NT * (int) sizeof(float) : 0;
+    if constexpr (slm_red_bytes > 0) {
+        slm_init<slm_red_bytes>();
+    }
+
+    const int  bpr = ncols / QK_K;
+    const auto c   = T::make(vx, nrows, bpr, row0);
+
+    simd<uint32_t, NT> rows;
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        rows[n] = row0 + n < nrows ? row0 + n : nrows - 1;
+    }
+
+    const uint32_t * yq  = (const uint32_t *) vy;
+    const uint32_t * yd  = (const uint32_t *) (vy + ncols);
+    const unsigned   yqw = ncols - 1;
+    const unsigned   ydw = ncols / QK8_1 * sizeof(sycl::half2) - 1;
+    const unsigned   yh  = ncv - 1;
+    const unsigned   yp  = stride_y_bytes - 1;
+
+    simd<float, NC * NT> Cf = 0.0f;
+    simd<int8_t, 512>    Bl = int8_t(0);
+    simd<int8_t, 512>    Bh = int8_t(0);
+    simd<int8_t, 512>    Ol = int8_t(1);
+
+    for (int sb = lid; sb < bpr; sb += ks) {
+        auto sc = T::template load_scales<HW>(c, sb, rows);
+
+        simd<float, 8 * RC> d8f[NB];
+        simd<float, 8 * RC> s8f[NB];
+#pragma unroll
+        for (int b = 0; b < NB; ++b) {
+            simd<uint32_t, 8 * RC> ds =
+                xmx::load_2d<HW, uint32_t, 8, RC, 1, false, false>(yd, ydw, yh, yp, sb * 8, b * RC);
+            simd<sycl::half, 16 * RC> dh = ds.template bit_cast_view<sycl::half>();
+            d8f[b] = convert<float>(simd<sycl::half, 8 * RC>(dh.template select<8 * RC, 2>(0)));
+        }
+
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const auto pd = T::template load_part<HW>(c, sb, part);
+            simd<uint32_t, 16 * RC> A2[NB];
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int gi = 4 * part + g;
+                if constexpr (pair) {
+                    if (g % 2 == 0) {
+#pragma unroll
+                        for (int b = 0; b < NB; ++b) {
+                            A2[b] = xmx::load_2d<HW, uint32_t, 8, RC, 2, false, false>(yq, yqw, yh, yp,
+                                                                                       sb * 64 + gi * 8, b * RC);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int b = 0; b < NB; ++b) {
+                        A2[b].template select<RC * 8, 1>(0) = xmx::load_2d<HW, uint32_t, 8, RC, 1, false, false>(
+                            yq, yqw, yh, yp, sb * 64 + gi * 8, b * RC);
+                    }
+                }
+                xmx_group<T, NC, 0>(Cf, pd, sc, A2, d8f, s8f, Bl, Bh, Ol, g, part, slm_red_bytes);
+            }
+        }
+    }
+
+    if constexpr (KS_MAX > 1) {
+        slm_block_store<float, NC * NT>(lid * NC * NT * sizeof(float), Cf);
+        barrier();
+        if (lid != 0) {
+            return;
+        }
+        Cf = 0.0f;
+#pragma unroll 4
+        for (int j = 0; j < ks; ++j) {
+            Cf += slm_block_load<float, NC * NT>(j * NC * NT * sizeof(float));
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < NC; ++m) {
+        if (m < ncv) {
+            block_store<float, NT>(dst + (size_t) m * ldd + row0, Cf.template select<NT, 1>(m * NT));
+        }
+    }
+}
+
+template <typename HW, int NC>
+static void xmx_mul_mat_qkv_launch(xmx_qkv_desc    desc,
+                                   int             total_tiles,
+                                   const char *    vy,
+                                   const int       ncols,
+                                   const int       ncv,
+                                   const int       stride_y_bytes,
+                                   dpct::queue_ptr stream) {
+    using T = xmx_traits_q4_k<false>;
+    constexpr int KS_MAX   = xmx_n_split<NC>();
+    constexpr int base_grf = xmx_grf<T, NC, false>();
+    const int bpr = ncols / QK_K;
+    int limit = KS_MAX;
+    static const int cap = ggml_sycl_get_env("GGML_SYCL_Q4_KS", 0);
+    if (cap > 0 && NC <= 8 && (ncols == 6656 || ncols == 19968 || ncols == 4096)) {
+        limit = std::min(cap, KS_MAX);
+    }
+    const int rounds = (bpr + limit - 1) / limit;
+    const int ks     = (bpr + rounds - 1) / rounds;
+
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) total_tiles * ks), sycl::range<1>(ks)),
+            sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<base_grf> },
+            [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                xmx_mul_mat_qkv_kernel<HW, NC, KS_MAX>(desc, vy, ncols, ncv, stride_y_bytes,
+                                                       (int) it.get_group(0), (int) it.get_local_id(0), ks);
+            });
+    });
+}
+
+static void xmx_mul_mat_qkv_ncols(xmx_qkv_desc    desc,
+                                  int             total_tiles,
+                                  const char *    vy,
+                                  const int       ncols,
+                                  const int       ncols_dst,
+                                  const int       stride_y_bytes,
+                                  dpct::queue_ptr stream) {
+    int chunk_max = XMX_CHUNK;
+    bool fixed = false;
+    static const int width = ggml_sycl_get_env("GGML_SYCL_Q4_VERIFY_TILE", 0);
+    if ((width == 4 || width == 8) && ncols_dst <= 16 &&
+        (ncols == 6656 || ncols == 19968 || ncols == 4096)) {
+        chunk_max = width;
+        static const int adaptive = ggml_sycl_get_env("GGML_SYCL_Q4_ADAPTIVE_TILE", 0);
+        if (adaptive && ncols_dst <= 4) {
+            chunk_max = 4;
+        }
+        fixed = true;
+    }
+    for (int c0 = 0; c0 < ncols_dst; c0 += chunk_max) {
+        const int    n  = std::min(chunk_max, ncols_dst - c0);
+        const char * y  = vy + (size_t) c0 * stride_y_bytes;
+        xmx_qkv_desc d  = desc;
+        for (int ti = 0; ti < desc.n_mats; ++ti) {
+            d.dst[ti] = desc.dst[ti] + (size_t) c0 * desc.nrows[ti];
+        }
+        const int nc = fixed ? chunk_max : (n > 32 ? 64 : (n > 16 ? 32 : (n > 8 ? 16 : n)));
+        switch (nc) {
+#define XMX_QKV_CASE(N) case N: xmx_mul_mat_qkv_launch<ggml_sycl_xmx::xe2, N>(d, total_tiles, y, ncols, n, stride_y_bytes, stream); break
+            XMX_QKV_CASE(1);
+            XMX_QKV_CASE(2);
+            XMX_QKV_CASE(3);
+            XMX_QKV_CASE(4);
+            XMX_QKV_CASE(5);
+            XMX_QKV_CASE(6);
+            XMX_QKV_CASE(7);
+            XMX_QKV_CASE(8);
+            XMX_QKV_CASE(16);
+#undef XMX_QKV_CASE
+            default:
+                GGML_ABORT("unsupported ncols_dst=%d for XMX QKV", n);
         }
     }
 }

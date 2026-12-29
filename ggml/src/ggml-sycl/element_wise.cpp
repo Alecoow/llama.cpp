@@ -371,6 +371,23 @@ static void unary_gated_op_flat_kernel(const T * x, const T * g, T * dst, const 
     }
 }
 
+template<typename F>
+static void unary_gated_op_flat_vec4_kernel(
+        const float * x, const float * g, float * dst, const uint64_t k4, const sycl::nd_item<1> & item_ct1, F func) {
+    const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
+    const sycl::float4 * g4 = reinterpret_cast<const sycl::float4 *>(g);
+    sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst);
+    SYCL_GLOBAL_ID_LOOP(k4, item_ct1) {
+        const sycl::float4 xv = x4[i];
+        const sycl::float4 gv = g4[i];
+        d4[i] = sycl::float4(
+            func(xv[0]) * gv[0],
+            func(xv[1]) * gv[1],
+            func(xv[2]) * gv[2],
+            func(xv[3]) * gv[3]);
+    }
+}
+
 template<typename T, typename F>
 static void unary_gated_op_generic_kernel(
         const T * x,
@@ -389,6 +406,34 @@ static void unary_gated_op_generic_kernel(
         const int64_t j0 = rc.x() * o0 + rc.y();
         const int64_t j1 = o0 == o1 ? j0 : rc.x() * o1 + rc.y();
         dst[i] = func(x[j0]) * g[j1];
+    }
+}
+
+template<typename F>
+static void unary_gated_op_generic_vec4_kernel(
+        const float * x,
+        const float * g,
+        float * dst,
+        const uint64_t k4,
+        const sycl::uint3 n4_fd,
+        const uint64_t o0_4,
+        const uint64_t o1_4,
+        const sycl::nd_item<1> & item_ct1,
+        F func) {
+    const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
+    const sycl::float4 * g4 = reinterpret_cast<const sycl::float4 *>(g);
+    sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst);
+    SYCL_GLOBAL_ID_LOOP(k4, item_ct1) {
+        const sycl::uint2 rc = fast_div_modulo((uint32_t) i, n4_fd);
+        const int64_t j0 = rc.x() * o0_4 + rc.y();
+        const int64_t j1 = o0_4 == o1_4 ? j0 : rc.x() * o1_4 + rc.y();
+        const sycl::float4 xv = x4[j0];
+        const sycl::float4 gv = g4[j1];
+        d4[i] = sycl::float4(
+            func(xv[0]) * gv[0],
+            func(xv[1]) * gv[1],
+            func(xv[2]) * gv[2],
+            func(xv[3]) * gv[3]);
     }
 }
 
@@ -686,6 +731,30 @@ static inline void ggml_sycl_op_unary_gated(
 
             // o0 == n and o1 == n make the index math the identity, so index flat
             // note: not ggml_is_contiguous - a fused [gate|up] src0 is contiguous with o0 == 2n
+            if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(dst_ptr)>>, float>) {
+                const bool vec4_ok = (k % 4 == 0) && (n % 4 == 0) && (o0 % 4 == 0) && (o1 % 4 == 0) &&
+                                     ((uintptr_t) x_ptr % 16 == 0) && ((uintptr_t) g_ptr % 16 == 0) &&
+                                     ((uintptr_t) dst_ptr % 16 == 0);
+                if (vec4_ok) {
+                    const uint64_t k4 = k / 4;
+                    const uint32_t nb4 = (uint32_t) ceil_div(k4, SYCL_GLU_BLOCK_SIZE);
+                    const sycl::nd_range<1> lr4(nb4 * sycl::range<1>(SYCL_GLU_BLOCK_SIZE),
+                                                sycl::range<1>(SYCL_GLU_BLOCK_SIZE));
+                    if (o0 == n && o1 == n) {
+                        main_stream->parallel_for(lr4,
+                            [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                unary_gated_op_flat_vec4_kernel(x_ptr, g_ptr, dst_ptr, k4, item_ct1, func);
+                            });
+                    } else {
+                        const sycl::uint3 n4_fd = init_fastdiv_values((uint32_t) (n / 4));
+                        main_stream->parallel_for(lr4,
+                            [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                unary_gated_op_generic_vec4_kernel(x_ptr, g_ptr, dst_ptr, k4, n4_fd, o0 / 4, o1 / 4, item_ct1, func);
+                            });
+                    }
+                    return;
+                }
+            }
             if (o0 == n && o1 == n) {
                 main_stream->parallel_for(launch_range,
                     [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {

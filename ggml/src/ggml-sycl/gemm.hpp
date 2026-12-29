@@ -17,6 +17,8 @@
 
 #if GGML_SYCL_DNNL
 
+#include <cstdlib>
+#include <cstring>
 #include "dnnl.hpp"
 #include "dnnl_sycl.hpp"
 
@@ -62,6 +64,15 @@ public:
         const auto c_md    = dnnl::memory::desc(c_dims, ct, c_strides);
         dnnl::primitive_attr primitive_attr;
         primitive_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
+        // A fixed prompt and greedy seed must not depend on the order in which
+        // workgroups finish a reduction. This does not make different shapes equivalent.
+        static const bool deterministic = [] {
+            const char * value = std::getenv("GGML_SYCL_DNN_DETERMINISTIC");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        if (deterministic) {
+            primitive_attr.set_deterministic(true);
+        }
 
 #ifdef GGML_SYCL_F16
         primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);

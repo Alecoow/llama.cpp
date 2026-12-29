@@ -125,6 +125,19 @@ bool ggml_sycl_mul_mat_vec_q_glu_plain(
     int                stride_col_dst,       // floats between output columns in dst
     dpct::queue_ptr    stream);
 
+// Multi-output Q4_K XMX GEMV sharing one quantized q8_1 activation buffer (2..4 matrices, e.g. Q+K+V or Q+K+V+gate).
+bool ggml_sycl_mul_mat_vec_q_qkv_xmx(
+    int                device,
+    int                n_mats,
+    const void * const vx[4],
+    float * const      dst[4],
+    const int          nrows[4],
+    const void *       vy,
+    int                ncols,
+    int                ncols_dst,
+    int                stride_col_y_bytes,
+    dpct::queue_ptr    stream);
+
 bool ggml_sycl_mul_mat_vec_q_id_supports_type(enum ggml_type src0_type);
 bool ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(enum ggml_type src0_type);
 

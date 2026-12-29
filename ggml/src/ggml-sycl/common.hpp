@@ -74,6 +74,10 @@ extern int g_ggml_sycl_enable_fusion;
 extern int g_ggml_sycl_fuse_conv_window;
 extern int g_ggml_sycl_enable_esimd;
 extern int g_ggml_sycl_mmid_esimd;
+extern int g_ggml_sycl_dense_esimd_max_cols;
+extern int64_t g_ggml_sycl_dense_esimd_min_weights;
+extern int g_ggml_sycl_dense_esimd_gm;
+extern int g_ggml_sycl_dense_esimd_kranges;
 extern int g_ggml_sycl_mmvq_wide;
 extern int g_ggml_sycl_enable_xmx_esimd;
 extern int g_ggml_sycl_xmx_max_cols;
@@ -290,6 +294,7 @@ static inline bool ggml_sycl_xmx_supports_type(ggml_type type) {
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_IQ4_XS:
             return true;
         default:
             return false;
@@ -310,7 +315,7 @@ static inline int ggml_sycl_xmx_min_cols(ggml_type type, int64_t k, int64_t rows
         // Glimmer's up/gate and down projections have different reuse from attention.
         return (k == 19968 || rows == 19968) ? g_sycl_q4_ffn_xmx_min : g_sycl_q4_xmx_min;
     }
-    return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K ? 1 : 2;
+    return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_IQ4_XS ? 1 : 2;
 }
 
 static int g_all_sycl_device_count = -1;
@@ -532,6 +537,8 @@ struct sdpa_partition {
     std::vector<dnnl::graph::logical_tensor> ins;
     dnnl::graph::logical_tensor              out;
     size_t id_q = 0, id_k = 0, id_v = 0, id_scale = 0, id_mask = 0;
+    size_t id_seq_kv = 0, id_seq_q = 0, id_neg_inf = 0;
+    int    mask_mode = 0;
     bool   has_mask = false;
     bool   ok = false;
 };
@@ -607,6 +614,7 @@ struct ggml_backend_sycl_context {
     }
 
     std::unordered_map<std::string, sdpa_partition> sdpa_partitions;
+    std::unordered_map<const void *, bool>          sdpa_causal_cache;
 #endif
 
     // pool

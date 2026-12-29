@@ -1127,10 +1127,19 @@ void launch_fattn(
         // If ntiles_total % blocks_per_wave != 0 then some efficiency is lost due to tail effects.
         // Test whether parallel_blocks can be set to a higher value for better efficiency.
         const int blocks_per_wave = nsm * max_blocks_per_sm;
+        int scheduling_tiles = ntiles_total;
+        if constexpr (DV == 128 && ncols1 == 1 && ncols2 == 8) {
+            static const int fixed = ggml_sycl_get_env("GGML_SYCL_GQA16_FIXED_TILE", 0);
+            if (fixed && Q->ne[1] <= 16 && Q->ne[2] == 32 && Q->ne[3] == 1 && K->ne[2] == 2 &&
+                K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
+                // Model occupancy as a single query; only the split heuristic changes.
+                scheduling_tiles = ntiles_z_gqa * K->ne[2];
+            }
+        }
         int nwaves_best = 0;
         int efficiency_percent_best = 0;
         for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KQ; ++parallel_blocks_test) {
-            const int nblocks_total = ntiles_total * parallel_blocks_test;
+            const int nblocks_total = scheduling_tiles * parallel_blocks_test;
             const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
             const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
 
